@@ -310,6 +310,12 @@ impl IrohReplica {
         &self.doc
     }
 
+    /// Returns the default author id used to publish records.
+    #[must_use]
+    pub fn author_id(&self) -> AuthorId {
+        self.author
+    }
+
     /// Downloads a blob from known sync peers if it is not present locally.
     async fn ensure_blob(&self, hash: iroh_blobs::Hash) -> Result<Vec<u8>> {
         if !self.blobs.has(hash).await.map_err(|e| iroh_err("check blob", e))? {
