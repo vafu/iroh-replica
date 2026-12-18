@@ -317,8 +317,24 @@ impl IrohReplica {
     }
 
     /// Downloads a blob from known sync peers if it is not present locally.
+    ///
+    /// An entry can be replicated through the docs set before any blob provider
+    /// connection is established, so discovery of sync peers and the download
+    /// itself are retried until [`DOWNLOAD_TIMEOUT`] elapses.
     async fn ensure_blob(&self, hash: iroh_blobs::Hash) -> Result<Vec<u8>> {
-        if !self.blobs.has(hash).await.map_err(|e| iroh_err("check blob", e))? {
+        let deadline = tokio::time::Instant::now() + DOWNLOAD_TIMEOUT;
+        let mut last_error = None;
+        loop {
+            if self.blobs.has(hash).await.map_err(|e| iroh_err("check blob", e))? {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(last_error.unwrap_or_else(|| {
+                    Error::Iroh(format!(
+                        "timed out downloading blob {hash}: no sync peers were known"
+                    ))
+                }));
+            }
             let peers = self
                 .doc
                 .get_sync_peers()
@@ -330,14 +346,20 @@ impl IrohReplica {
                 .filter_map(|bytes| PublicKey::from_bytes(bytes).ok())
                 .collect();
             if providers.is_empty() {
-                return Err(Error::Iroh(format!(
-                    "blob {hash} not available locally and no sync peers are known"
-                )));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
-            tokio::time::timeout(DOWNLOAD_TIMEOUT, self.downloader.download(hash, providers))
-                .await
-                .map_err(|_| Error::Iroh(format!("timed out downloading blob {hash}")))?
-                .map_err(|e| iroh_err("download blob", e))?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, self.downloader.download(hash, providers)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    last_error = Some(iroh_err("download blob", error));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(_) => {
+                    last_error = Some(Error::Iroh(format!("timed out downloading blob {hash}")));
+                }
+            }
         }
         let bytes = self
             .blobs

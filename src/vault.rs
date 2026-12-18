@@ -10,11 +10,12 @@
 //! expressed as additional immutable records rather than by changing
 //! [`Vault::append_note`] or [`Vault::publish`].
 
-use std::sync::Arc;
-
-use futures_util::stream::BoxStream;
-
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures_util::StreamExt;
+use futures_util::stream::{self, BoxStream};
 
 use crate::crypto::VaultKey;
 use crate::error::{Error, Result};
@@ -29,7 +30,13 @@ use crate::replica::{Replica, VaultId, VaultTicket};
 pub struct Vault {
     replica: Arc<dyn Replica>,
     key: VaultKey,
+    /// Next per-device sequence number, or [`SEQUENCE_UNINITIALIZED`] until the
+    /// first record is created and existing records have been scanned.
+    sequence: Arc<AtomicU64>,
 }
+
+/// Sentinel meaning the local device's sequence counter has not been loaded.
+const SEQUENCE_UNINITIALIZED: u64 = u64::MAX;
 
 impl std::fmt::Debug for Vault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,7 +50,11 @@ impl std::fmt::Debug for Vault {
 impl Vault {
     /// Wraps a replica and vault key into a vault.
     pub fn new(replica: Arc<dyn Replica>, key: VaultKey) -> Self {
-        Self { replica, key }
+        Self {
+            replica,
+            key,
+            sequence: Arc::new(AtomicU64::new(SEQUENCE_UNINITIALIZED)),
+        }
     }
 
     /// Returns the identifier of the replicated vault namespace.
@@ -60,19 +71,20 @@ impl Vault {
 
     /// Creates and publishes a new immutable note record.
     ///
-    /// The record receives a fresh random id. Its sequence number is `0` and it
-    /// has no parents, as required for immutable notes.
+    /// The record receives a fresh random id, the next local device sequence
+    /// number, and no parents.
     pub async fn append_note(
         &self,
         path: Option<String>,
         body: impl Into<Vec<u8>>,
     ) -> Result<Record> {
         let id = RecordId::generate();
+        let sequence = self.next_sequence().await?;
         let meta = RecordMeta::new(
             id.clone(),
             RecordKind::Note,
             self.replica.device_id(),
-            0,
+            sequence,
             path,
         );
         let record = Record {
@@ -136,7 +148,9 @@ impl Vault {
         body: impl Into<Vec<u8>>,
     ) -> Result<Record> {
         let document = DocumentId::generate();
-        let record = self.new_record(RecordKind::Revision, path, body, Some(document), Vec::new());
+        let record = self
+            .new_record(RecordKind::Revision, path, body, Some(document), Vec::new())
+            .await?;
         self.publish(&record).await?;
         Ok(record)
     }
@@ -162,13 +176,15 @@ impl Vault {
                 )));
             }
         }
-        let record = self.new_record(
-            RecordKind::Revision,
-            path,
-            body,
-            Some(document.clone()),
-            parents,
-        );
+        let record = self
+            .new_record(
+                RecordKind::Revision,
+                path,
+                body,
+                Some(document.clone()),
+                parents,
+            )
+            .await?;
         self.publish(&record).await?;
         Ok(record)
     }
@@ -250,34 +266,124 @@ impl Vault {
         };
         let parents: Vec<RecordId> = conflict.head_ids();
         let fallback_path = conflict.heads().first().and_then(|r| r.meta.path.clone());
-        let record = self.new_record(
-            RecordKind::Resolution,
-            path.or(fallback_path),
-            body,
-            Some(document.clone()),
-            parents,
-        );
+        let record = self
+            .new_record(
+                RecordKind::Resolution,
+                path.or(fallback_path),
+                body,
+                Some(document.clone()),
+                parents,
+            )
+            .await?;
         self.publish(&record).await?;
         Ok(Some(record))
     }
 
+    /// Resolves every currently conflicted document with `policy`.
+    ///
+    /// Returns the published resolution records in deterministic document
+    /// order. Documents the policy leaves unresolved are skipped.
+    pub async fn resolve_all(&self, policy: &dyn MergePolicy) -> Result<Vec<Record>> {
+        let mut resolved = Vec::new();
+        for conflict in self.conflicts().await? {
+            if let Some(record) = self.resolve_with(conflict.document(), policy).await? {
+                resolved.push(record);
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Streams resolution records as newly observed records create conflicts.
+    ///
+    /// Watches the replica for new record ids. Whenever a record causes its
+    /// document to have more than one head, `policy` is consulted and, if it
+    /// resolves, the published resolution record is yielded. Policies are
+    /// awaited sequentially, so an application-provided policy may prompt the
+    /// user without racing other resolutions.
+    ///
+    /// The stream ends when the underlying replica watch stream ends.
+    pub async fn watch_and_resolve(
+        &self,
+        policy: Arc<dyn MergePolicy>,
+    ) -> Result<BoxStream<'static, Result<Record>>> {
+        let ids = self.replica.watch().await?;
+        let state = (self.clone(), ids, policy);
+        let stream = stream::unfold(state, |(vault, mut ids, policy)| async move {
+            loop {
+                let id = match ids.next().await? {
+                    Ok(id) => id,
+                    Err(error) => return Some((Err(error), (vault, ids, policy))),
+                };
+                let record = match vault.get(&id).await {
+                    Ok(record) => record,
+                    Err(error) => return Some((Err(error), (vault, ids, policy))),
+                };
+                let Some(document) = record.meta.document.clone() else {
+                    continue;
+                };
+                let heads = match vault.heads(&document).await {
+                    Ok(heads) => heads,
+                    Err(error) => return Some((Err(error), (vault, ids, policy))),
+                };
+                if heads.len() <= 1 {
+                    continue;
+                }
+                match vault.resolve_with(&document, policy.as_ref()).await {
+                    Ok(Some(resolution)) => {
+                        return Some((Ok(resolution), (vault, ids, policy)));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Some((Err(error), (vault, ids, policy))),
+                }
+            }
+        });
+        Ok(stream.boxed())
+    }
+
+    /// Returns the next sequence number for this device.
+    ///
+    /// On first use, scans existing records to find the highest sequence
+    /// created by the local device and continues after it, so a reopened vault
+    /// never reuses a sequence number.
+    async fn next_sequence(&self) -> Result<u64> {
+        if self.sequence.load(Ordering::SeqCst) == SEQUENCE_UNINITIALIZED {
+            let device = self.replica.device_id();
+            let mut max: Option<u64> = None;
+            for record in self.list_records().await? {
+                if record.meta.device == device {
+                    max = Some(max.map_or(record.meta.sequence, |m| m.max(record.meta.sequence)));
+                }
+            }
+            let next = max.map_or(0, |m| m.saturating_add(1));
+            // If another task initialized concurrently, keep its value.
+            let _ = self.sequence.compare_exchange(
+                SEQUENCE_UNINITIALIZED,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        Ok(self.sequence.fetch_add(1, Ordering::SeqCst))
+    }
+
     /// Builds a new record for this device without publishing it.
-    fn new_record(
+    async fn new_record(
         &self,
         kind: RecordKind,
         path: Option<String>,
         body: impl Into<Vec<u8>>,
         document: Option<DocumentId>,
         parents: Vec<RecordId>,
-    ) -> Record {
+    ) -> Result<Record> {
         let id = RecordId::generate();
-        let mut meta = RecordMeta::new(id, kind, self.replica.device_id(), 0, path);
+        let sequence = self.next_sequence().await?;
+        let mut meta = RecordMeta::new(id, kind, self.replica.device_id(), sequence, path);
         meta.document = document;
         meta.parents = parents;
-        Record {
+        Ok(Record {
             meta,
             body: body.into(),
-        }
+        })
     }
 
     /// Lists the ids of all records currently known to the replica.
