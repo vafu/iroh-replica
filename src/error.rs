@@ -32,6 +32,10 @@ pub enum Error {
     #[error("invalid vault ticket: {0}")]
     Ticket(String),
 
+    /// A merge policy returned an invalid decision or failed to resolve.
+    #[error("merge error: {0}")]
+    Merge(String),
+
     /// The replica has been shut down.
     #[error("replica is shut down")]
     Closed,

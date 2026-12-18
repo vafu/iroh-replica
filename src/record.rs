@@ -80,6 +80,46 @@ impl std::fmt::Display for DeviceId {
     }
 }
 
+/// Identifier of a logical document: a causal graph of immutable records.
+///
+/// A document id is independent of any path, so renaming a file or changing its
+/// location does not break its history. It is a random 32-byte identifier in
+/// hex form.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocumentId(String);
+
+impl DocumentId {
+    /// Generates a new random document id.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("operating system RNG must be available");
+        Self(hex::encode(bytes))
+    }
+
+    /// Parses a document id from its hex representation.
+    pub fn parse(id: impl Into<String>) -> Result<Self> {
+        let id = id.into();
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Corrupt(format!("invalid document id: {id}")));
+        }
+        Ok(Self(id.to_ascii_lowercase()))
+    }
+
+    /// Returns the document id as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DocumentId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Well-known record kinds.
 ///
 /// The kind discriminator lets one namespace hold multiple record families.
@@ -120,7 +160,13 @@ pub struct RecordMeta {
     pub local_offset_minutes: Option<i32>,
     /// Logical path the record applies to, if any.
     pub path: Option<String>,
-    /// Ids of records this one causally follows. Empty for notes.
+    /// The document this record belongs to, if any.
+    ///
+    /// `None` for standalone immutable notes; `Some` for records in a document
+    /// history (revisions, conflict markers, and resolutions).
+    #[serde(default)]
+    pub document: Option<DocumentId>,
+    /// Ids of records this one causally follows. Empty for notes and document roots.
     pub parents: Vec<RecordId>,
 }
 
@@ -145,6 +191,7 @@ impl RecordMeta {
             created_at_ms,
             local_offset_minutes: None,
             path,
+            document: None,
             parents: Vec::new(),
         }
     }

@@ -14,9 +14,12 @@ use std::sync::Arc;
 
 use futures_util::stream::BoxStream;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::crypto::VaultKey;
 use crate::error::{Error, Result};
-use crate::record::{Record, RecordId, RecordKind, RecordMeta, record_aad};
+use crate::merge::{Conflict, MergeDecision, MergePolicy};
+use crate::record::{DocumentId, Record, RecordId, RecordKind, RecordMeta, record_aad};
 use crate::replica::{Replica, VaultId, VaultTicket};
 
 /// Encrypted, append-only store of immutable records.
@@ -121,6 +124,160 @@ impl Vault {
             )));
         }
         Ok(record)
+    }
+
+    /// Creates a new logical document with an initial revision.
+    ///
+    /// The document gets a fresh random [`DocumentId`] independent of its path,
+    /// so the identity survives renames. The initial revision has no parents.
+    pub async fn create_document(
+        &self,
+        path: Option<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Result<Record> {
+        let document = DocumentId::generate();
+        let record = self.new_record(RecordKind::Revision, path, body, Some(document), Vec::new());
+        self.publish(&record).await?;
+        Ok(record)
+    }
+
+    /// Appends a revision to an existing document.
+    ///
+    /// `parents` are the heads the revision is based on. Passing the current
+    /// single head extends the document linearly; passing several heads
+    /// records a merge of concurrent branches. An empty `parents` list is only
+    /// valid if the document has no records yet.
+    pub async fn append_revision(
+        &self,
+        document: &DocumentId,
+        parents: Vec<RecordId>,
+        path: Option<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Result<Record> {
+        for parent in &parents {
+            let record = self.get(parent).await?;
+            if record.meta.document.as_ref() != Some(document) {
+                return Err(Error::Merge(format!(
+                    "parent {parent} does not belong to document {document}"
+                )));
+            }
+        }
+        let record = self.new_record(
+            RecordKind::Revision,
+            path,
+            body,
+            Some(document.clone()),
+            parents,
+        );
+        self.publish(&record).await?;
+        Ok(record)
+    }
+
+    /// Returns all records that belong to `document`.
+    pub async fn document_records(&self, document: &DocumentId) -> Result<Vec<Record>> {
+        let records = self.list_records().await?;
+        Ok(records
+            .into_iter()
+            .filter(|record| record.meta.document.as_ref() == Some(document))
+            .collect())
+    }
+
+    /// Returns the current heads of `document`.
+    ///
+    /// A head is a record that no other record in the document lists as a
+    /// parent. More than one head means the document has concurrent branches.
+    pub async fn heads(&self, document: &DocumentId) -> Result<Vec<Record>> {
+        let records = self.document_records(document).await?;
+        let superseded: BTreeSet<RecordId> = records
+            .iter()
+            .flat_map(|record| record.meta.parents.iter().cloned())
+            .collect();
+        let mut heads: Vec<Record> = records
+            .into_iter()
+            .filter(|record| !superseded.contains(&record.meta.id))
+            .collect();
+        heads.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+        Ok(heads)
+    }
+
+    /// Returns every document with more than one head.
+    pub async fn conflicts(&self) -> Result<Vec<Conflict>> {
+        let records = self.list_records().await?;
+        let mut by_document: BTreeMap<DocumentId, Vec<Record>> = BTreeMap::new();
+        for record in records {
+            if let Some(document) = record.meta.document.clone() {
+                by_document.entry(document).or_default().push(record);
+            }
+        }
+        let mut conflicts = Vec::new();
+        for (document, records) in by_document {
+            let superseded: BTreeSet<RecordId> = records
+                .iter()
+                .flat_map(|record| record.meta.parents.iter().cloned())
+                .collect();
+            let mut heads: Vec<Record> = records
+                .into_iter()
+                .filter(|record| !superseded.contains(&record.meta.id))
+                .collect();
+            if heads.len() > 1 {
+                heads.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+                conflicts.push(Conflict::new(document, heads));
+            }
+        }
+        Ok(conflicts)
+    }
+
+    /// Applies a merge policy to a document's conflict, if it has one.
+    ///
+    /// Returns the published resolution record, or `None` when the document is
+    /// not conflicted or the policy chose [`MergeDecision::Unresolved`].
+    ///
+    /// The resolution is an ordinary immutable record whose parents are all
+    /// conflicting heads; neither head is ever deleted.
+    pub async fn resolve_with(
+        &self,
+        document: &DocumentId,
+        policy: &dyn MergePolicy,
+    ) -> Result<Option<Record>> {
+        let heads = self.heads(document).await?;
+        if heads.len() <= 1 {
+            return Ok(None);
+        }
+        let conflict = Conflict::new(document.clone(), heads);
+        let decision = policy.resolve(&conflict).await?;
+        let MergeDecision::Resolve { body, path } = decision else {
+            return Ok(None);
+        };
+        let parents: Vec<RecordId> = conflict.head_ids();
+        let fallback_path = conflict.heads().first().and_then(|r| r.meta.path.clone());
+        let record = self.new_record(
+            RecordKind::Resolution,
+            path.or(fallback_path),
+            body,
+            Some(document.clone()),
+            parents,
+        );
+        self.publish(&record).await?;
+        Ok(Some(record))
+    }
+
+    /// Builds a new record for this device without publishing it.
+    fn new_record(
+        &self,
+        kind: RecordKind,
+        path: Option<String>,
+        body: impl Into<Vec<u8>>,
+        document: Option<DocumentId>,
+        parents: Vec<RecordId>,
+    ) -> Record {
+        let id = RecordId::generate();
+        let mut meta = RecordMeta::new(id, kind, self.replica.device_id(), 0, path);
+        meta.document = document;
+        meta.parents = parents;
+        Record {
+            meta,
+            body: body.into(),
+        }
     }
 
     /// Lists the ids of all records currently known to the replica.
